@@ -320,7 +320,12 @@ export function defineRegex<const Options extends DefineRegexOptions>(
 ): WandRegExp<DefineRegexMagic<Options>>
 export function defineRegex(options: DefineRegexOptions): unknown {
 	const { flags, match = "contains" } = options
-	const inputs = "inputs" in options ? options.inputs : options.pattern
+	const inputs =
+		(options as { readonly inputs?: readonly MagicInput[] }).inputs ??
+		(options as { readonly pattern?: readonly MagicInput[] }).pattern
+	if (!inputs) {
+		throw new TypeError("defineRegex requires either `inputs` or `pattern`")
+	}
 
 	if (flags !== undefined) {
 		return match === "exact"
@@ -420,24 +425,35 @@ export function createExactRegExpWithFlags(
 	return fromMagic(magic)
 }
 
-function normalizeFlagInput(
-	flags: readonly MagicFlagInput[],
-): readonly Flag[] | ReadonlySet<Flag> {
-	if (flags.length !== 1) {
-		return [...flags] as Flag[]
-	}
+function normalizeFlagInput(flags: readonly MagicFlagInput[]): readonly Flag[] {
+	const normalized: Flag[] = []
+	for (const candidate of flags) {
+		if (typeof candidate === "string") {
+			normalized.push(...(candidate.split("") as Flag[]))
+			continue
+		}
 
-	const candidate = flags[0] as MagicFlagInput
-	if (typeof candidate === "string") {
-		return [...candidate] as Flag[]
-	}
+		if (isIterable(candidate)) {
+			for (const flag of candidate) normalized.push(flag as Flag)
+			continue
+		}
 
-	return candidate as readonly Flag[] | ReadonlySet<Flag>
+		normalized.push(candidate as Flag)
+	}
+	return normalized
+}
+
+function isIterable(value: unknown): value is Iterable<unknown> {
+	return (
+		(typeof value === "object" || typeof value === "function") &&
+		value !== null &&
+		typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function"
+	)
 }
 
 function createMagicRegExpWithFlagInput(
 	inputs: readonly MagicInput[],
-	flagInput: readonly Flag[] | ReadonlySet<Flag>,
+	flagInput: readonly Flag[],
 ) {
 	return (
 		createMagicRegExp as (
