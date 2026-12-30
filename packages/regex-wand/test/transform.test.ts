@@ -199,6 +199,60 @@ const id = createRegExp(piece)`,
 		expect(result).toBeUndefined()
 	})
 
+	it("does not resolve unimported regex-wand exports from local variables", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { defineRegex } from "regex-wand"
+
+const word = "custom"
+const char = "x"
+const digit = "42"
+const route = defineRegex({ inputs: [word, char, digit] })`,
+			"unimported-collision.ts",
+		)
+
+		expect(result).toBeUndefined()
+	})
+
+	it("does not compile calls that reference shadowed parameters or locals", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { createRegExp, digit, word } from "regex-wand"
+
+function fromParam(digit) {
+  return createRegExp(digit)
+}
+
+function fromLocal() {
+  const word = "custom"
+  return createRegExp(word)
+}
+
+const staticRoute = createRegExp("id:", digit.times.atLeast(1).grouped())`,
+			"shadowed.ts",
+		)
+
+		expect(result?.code).toContain("/id:(\\d{1,})/")
+		expect(result?.code).toContain("createRegExp(digit)")
+		expect(result?.code).toContain("createRegExp(word)")
+		expect(result?.code.match(/Object\.assign/g)).toHaveLength(1)
+		expect(result?.code).toContain('from "regex-wand"')
+	})
+
+	it("does not compile calls through a shadowed namespace binding", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import * as wand from "regex-wand"
+
+function shadow(wand) {
+  return wand.createRegExp("ok")
+}`,
+			"shadowed-namespace.ts",
+		)
+
+		expect(result).toBeUndefined()
+	})
+
 	it("ignores files without regex-wand imports or supported builders", async () => {
 		const noImport = await transformHandler.call(
 			context,

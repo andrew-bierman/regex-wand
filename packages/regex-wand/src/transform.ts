@@ -64,7 +64,7 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 			if (!code.includes(REGEX_WAND_SPECIFIER)) return
 
 			const ast = parseCode(code, this.parse) as AstNode
-			const contextMap = { ...REGEX_WAND_CONTEXT }
+			const contextMap: Record<string, unknown> = {}
 			const wrapperNames = new Set<string>()
 			const namespaceNames = new Set<string>()
 			const regexWandImports: RegexWandImport[] = []
@@ -114,12 +114,13 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 			const context = createContext(contextMap)
 			const replacements: Array<{ end: number; start: number; value: string }> = []
 
-			walkAST(ast, (node) => {
+			walkASTWithScopes(ast, [], (node, scopes) => {
 				if (node.type !== "CallExpression") return
 				if (node.start == null || node.end == null) return
 
 				const call = node as CallExpressionNode
 				if (!isRegexWandBuilderCall(call, wrapperNames, namespaceNames)) return
+				if (hasShadowedReference(call, scopes, contextMap)) return
 
 				try {
 					const value = runInContext(code.slice(node.start, node.end), context)
@@ -164,6 +165,195 @@ function walkAST(node: AstNode, enter: (node: AstNode) => void) {
 		}
 
 		if (isAstNode(value)) walkAST(value, enter)
+	}
+}
+
+function walkASTWithScopes(
+	node: AstNode,
+	scopes: readonly Set<string>[],
+	enter: (node: AstNode, scopes: readonly Set<string>[]) => void,
+) {
+	const bindings = new Set<string>()
+	collectScopeBindings(node, bindings)
+
+	const nextScopes = bindings.size > 0 ? [...scopes, bindings] : scopes
+	enter(node, nextScopes)
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) walkASTWithScopes(child, nextScopes, enter)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) walkASTWithScopes(value, nextScopes, enter)
+	}
+}
+
+function collectScopeBindings(node: AstNode, names: Set<string>) {
+	if (node.type === "Program" || node.type === "BlockStatement") {
+		for (const statement of (node.body as AstNode[] | undefined) ?? []) {
+			if (statement.type === "VariableDeclaration") {
+				collectVariableDeclarationNames(statement, names)
+				continue
+			}
+
+			if (
+				statement.type === "FunctionDeclaration" ||
+				statement.type === "ClassDeclaration"
+			) {
+				const id = statement.id as IdentifierNode | undefined
+				if (id?.name) names.add(id.name)
+			}
+		}
+		if (node.type === "Program") collectVarNames(node, names)
+		return
+	}
+
+	if (
+		node.type === "FunctionDeclaration" ||
+		node.type === "FunctionExpression" ||
+		node.type === "ArrowFunctionExpression"
+	) {
+		if (node.type === "FunctionExpression") {
+			const id = node.id as IdentifierNode | undefined
+			if (id?.name) names.add(id.name)
+		}
+
+		for (const param of (node.params as AstNode[] | undefined) ?? []) {
+			collectPatternNames(param, names)
+		}
+		collectVarNames(node.body as AstNode | undefined, names)
+		return
+	}
+
+	if (node.type === "CatchClause") {
+		collectPatternNames(node.param as AstNode | undefined, names)
+		return
+	}
+
+	if (
+		node.type === "ForStatement" ||
+		node.type === "ForInStatement" ||
+		node.type === "ForOfStatement"
+	) {
+		const declaration =
+			node.type === "ForStatement"
+				? (node.init as AstNode | undefined)
+				: (node.left as AstNode | undefined)
+		if (declaration?.type === "VariableDeclaration") {
+			collectVariableDeclarationNames(declaration, names)
+		}
+	}
+}
+
+function collectVarNames(node: AstNode | undefined, names: Set<string>) {
+	if (!node) return
+	if (
+		node.type === "FunctionDeclaration" ||
+		node.type === "FunctionExpression" ||
+		node.type === "ArrowFunctionExpression"
+	) {
+		return
+	}
+	if (node.type === "VariableDeclaration" && node.kind === "var") {
+		collectVariableDeclarationNames(node, names)
+	}
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) collectVarNames(child, names)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) collectVarNames(value, names)
+	}
+}
+
+function collectVariableDeclarationNames(node: AstNode, names: Set<string>) {
+	for (const declarator of (node.declarations as AstNode[] | undefined) ?? []) {
+		collectPatternNames(declarator.id as AstNode | undefined, names)
+	}
+}
+
+function collectPatternNames(pattern: AstNode | undefined, names: Set<string>) {
+	if (!pattern) return
+
+	if (pattern.type === "Identifier") {
+		const id = pattern as IdentifierNode
+		if (id.name) names.add(id.name)
+		return
+	}
+
+	if (pattern.type === "ObjectPattern") {
+		for (const property of (pattern.properties as AstNode[] | undefined) ?? []) {
+			if (property.type === "RestElement") {
+				collectPatternNames(property.argument as AstNode | undefined, names)
+			} else {
+				collectPatternNames(property.value as AstNode | undefined, names)
+			}
+		}
+		return
+	}
+
+	if (pattern.type === "ArrayPattern") {
+		for (const element of (pattern.elements as Array<AstNode | null> | undefined) ?? []) {
+			collectPatternNames(element ?? undefined, names)
+		}
+		return
+	}
+
+	if (pattern.type === "AssignmentPattern") {
+		collectPatternNames(pattern.left as AstNode | undefined, names)
+		return
+	}
+
+	if (pattern.type === "RestElement") {
+		collectPatternNames(pattern.argument as AstNode | undefined, names)
+	}
+}
+
+function hasShadowedReference(
+	call: CallExpressionNode,
+	scopes: readonly Set<string>[],
+	contextMap: Record<string, unknown>,
+) {
+	if (scopes.length === 0) return false
+
+	const names = new Set<string>()
+	collectIdentifierNames(call, names)
+	for (const name of names) {
+		if (!(name in contextMap)) continue
+		if (scopes.some((scope) => scope.has(name))) return true
+	}
+	return false
+}
+
+function collectIdentifierNames(node: AstNode, names: Set<string>) {
+	if (node.type === "Identifier") {
+		const id = node as IdentifierNode
+		if (id.name) names.add(id.name)
+		return
+	}
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) collectIdentifierNames(child, names)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) collectIdentifierNames(value, names)
 	}
 }
 
