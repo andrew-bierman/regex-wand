@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm"
 import type { Flag } from "magic-regexp"
 import { createRegExp as createMagicRegExp } from "magic-regexp"
 import { describe, expect, it } from "vitest"
@@ -213,6 +214,37 @@ describe("regex-wand", () => {
 		expect(arrayFlags.flags).toBe("gi")
 		expect(setFlags.flags).toBe("gi")
 		expect(setFlags.test("OK")).toBe(true)
+	})
+
+	it("normalizes flags from cross-realm Sets and custom iterables", () => {
+		const crossRealmSet = runInNewContext('new Set(["g", "i"])') as Set<Flag>
+		const customIterable = {
+			*[Symbol.iterator]() {
+				yield "g"
+				yield "i"
+			},
+		}
+		const setFlags = createRegExpWithFlags(["ok"], crossRealmSet)
+		const iterableFlags = createRegExpWithFlags(
+			["ok"],
+			customIterable as unknown as ReadonlySet<Flag>,
+		)
+
+		expect(setFlags.flags).toBe("gi")
+		expect(setFlags.test("OK")).toBe(true)
+		expect(iterableFlags.flags).toBe("gi")
+		expect(iterableFlags.test("OK")).toBe(true)
+	})
+
+	it("falls back to pattern when inputs is explicitly undefined", () => {
+		const route = defineRegex({
+			inputs: undefined,
+			match: "exact",
+			pattern: ["/users/", digit.times.atLeast(1).as("userId")],
+		} as unknown as Parameters<typeof defineRegex>[0])
+
+		expect(route.test("/users/42")).toBe(true)
+		expect(route.exec("/users/42")?.groups).toEqual({ userId: "42" })
 	})
 
 	it("passes through native RegExp flag behavior", () => {

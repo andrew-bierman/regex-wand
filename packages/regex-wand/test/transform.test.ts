@@ -50,7 +50,7 @@ route.toRegExp()`,
 		)
 
 		expect(result?.code).toContain("Object.assign")
-		expect(result?.code).toContain("ark: regex")
+		expect(result?.code).toContain("ark: __regexWandRegExp")
 		expect(result?.code).toContain("toRegExp")
 		expect(result?.code).toContain("/^\\/users\\/(?<userId>\\d{1,})$/")
 		expect(result?.code).not.toContain("createExactRegExp(")
@@ -197,6 +197,237 @@ const id = createRegExp(piece)`,
 		)
 
 		expect(result).toBeUndefined()
+	})
+
+	it("does not resolve unimported regex-wand exports from local variables", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { defineRegex } from "regex-wand"
+
+const word = "custom"
+const char = "x"
+const digit = "42"
+const route = defineRegex({ inputs: [word, char, digit] })`,
+			"unimported-collision.ts",
+		)
+
+		expect(result).toBeUndefined()
+	})
+
+	it("does not compile calls that reference shadowed parameters or locals", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { createRegExp, digit, word } from "regex-wand"
+
+function fromParam(digit) {
+  return createRegExp(digit)
+}
+
+function fromLocal() {
+  const word = "custom"
+  return createRegExp(word)
+}
+
+const staticRoute = createRegExp("id:", digit.times.atLeast(1).grouped())`,
+			"shadowed.ts",
+		)
+
+		expect(result?.code).toContain("/id:(\\d{1,})/")
+		expect(result?.code).toContain("createRegExp(digit)")
+		expect(result?.code).toContain("createRegExp(word)")
+		expect(result?.code.match(/Object\.assign/g)).toHaveLength(1)
+		expect(result?.code).toContain('from "regex-wand"')
+	})
+
+	it("does not compile calls through a shadowed namespace binding", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import * as wand from "regex-wand"
+
+function shadow(wand) {
+  return wand.createRegExp("ok")
+}`,
+			"shadowed-namespace.ts",
+		)
+
+		expect(result).toBeUndefined()
+	})
+
+	it("does not compile calls shadowed by switch cases or named class expressions", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { createRegExp, digit } from "regex-wand"
+
+function fromSwitch(value) {
+  switch (value) {
+    case 1:
+      const digit = "local"
+      return createRegExp(digit)
+  }
+}
+
+function fromClassExpression() {
+  const C = class digit {
+    run() {
+      return createRegExp(digit)
+    }
+  }
+  return new C().run()
+}
+
+const staticRoute = createRegExp("id:", digit.times.atLeast(1).grouped())`,
+			"switch-class-shadowed.ts",
+		)
+
+		expect(result?.code).toContain("/id:(\\d{1,})/")
+		expect(result?.code.match(/Object\.assign/g)).toHaveLength(1)
+		expect(result?.code.match(/createRegExp\(digit\)/g)).toHaveLength(2)
+		expect(result?.code).toContain('from "regex-wand"')
+	})
+
+	it("applies call replacements and import removals in one original-coordinate pass", async () => {
+		const result = await transformHandler.call(
+			context,
+			`const route = createExactRegExp("/users/", digit.times.atLeast(1).as("userId"))
+import { createExactRegExp, digit } from "regex-wand"
+export const ok = route.test("/users/42")`,
+			"import-after-call.ts",
+		)
+
+		expect(result?.code).toContain("/^\\/users\\/(?<userId>\\d{1,})$/")
+		expect(result?.code).toContain("export const ok = route.test")
+		expect(result?.code).not.toContain("import ")
+		expect(result?.code).not.toContain('from "regex-wand"')
+		expect(result?.code.match(/Object\.assign/g)).toHaveLength(1)
+	})
+
+	it("cleans up imports whose local names collide with adapter temporaries", async () => {
+		const regexAlias = await transformHandler.call(
+			context,
+			`import { createRegExp as regex } from "regex-wand"
+
+const route = regex("id:42")`,
+			"regex-alias.ts",
+		)
+		const internalAlias = await transformHandler.call(
+			context,
+			`import { createRegExp as __regexWandRegExp } from "regex-wand"
+
+const route = __regexWandRegExp("id:42")`,
+			"internal-alias.ts",
+		)
+
+		expect(regexAlias?.code).not.toContain("import ")
+		expect(regexAlias?.code).not.toContain('from "regex-wand"')
+		expect(regexAlias?.code).toContain("/id:42/")
+		expect(internalAlias?.code).not.toContain("import ")
+		expect(internalAlias?.code).not.toContain('from "regex-wand"')
+		expect(internalAlias?.code).toContain("const __regexWandRegExp_ =")
+		expect(internalAlias?.code).toContain("/id:42/")
+	})
+
+	it("replaces nested builder calls once using the outer call", async () => {
+		const result = await transformHandler.call(
+			context,
+			`import { createExactRegExp, createRegExp } from "regex-wand"
+
+const route = createRegExp("id:", String(createExactRegExp("a")))`,
+			"nested.ts",
+		)
+
+		expect(result?.code.match(/Object\.assign/g)).toHaveLength(1)
+		expect(result?.code).not.toContain("createExactRegExp(")
+		expect(result?.code).not.toContain("createRegExp(")
+		expect(result?.code).toContain("id:")
+	})
+
+	it("supports static computed namespace members but not dynamic ones", async () => {
+		const staticResult = await transformHandler.call(
+			context,
+			`import * as wand from "regex-wand"
+
+const route = wand["createExactRegExp"]("/users/", wand["digit"].times.atLeast(1).as("userId"))`,
+			"computed.ts",
+		)
+		const dynamicResult = await transformHandler.call(
+			context,
+			`import * as wand from "regex-wand"
+
+const key = "createRegExp"
+const route = wand[key]("id:42")`,
+			"computed-dynamic.ts",
+		)
+
+		expect(staticResult?.code).toContain("/^\\/users\\/(?<userId>\\d{1,})$/")
+		expect(staticResult?.code).not.toContain('from "regex-wand"')
+		expect(dynamicResult).toBeUndefined()
+	})
+
+	it("preserves type-only import declarations and specifiers", async () => {
+		const parseWithTypeImport = (code: string) => {
+			const ast = parse(code, {
+				ecmaVersion: "latest",
+				sourceType: "module",
+			}) as unknown as {
+				body: Array<{
+					importKind?: string
+					specifiers?: Array<{
+						importKind?: string
+						imported?: { name?: string }
+					}>
+					type: string
+				}>
+			}
+			for (const node of ast.body) {
+				if (node.type !== "ImportDeclaration") continue
+				node.importKind = "type"
+			}
+			return ast
+		}
+		const parseWithTypeSpecifier = (code: string) => {
+			const ast = parse(code, {
+				ecmaVersion: "latest",
+				sourceType: "module",
+			}) as unknown as {
+				body: Array<{
+					specifiers?: Array<{
+						importKind?: string
+						imported?: { name?: string }
+					}>
+					type: string
+				}>
+			}
+			for (const node of ast.body) {
+				if (node.type !== "ImportDeclaration") continue
+				for (const specifier of node.specifiers ?? []) {
+					if (specifier.imported?.name === "WandRegExp") {
+						specifier.importKind = "type"
+					}
+				}
+			}
+			return ast
+		}
+
+		const declarationOnly = await transformHandler.call(
+			{ parse: parseWithTypeImport },
+			`import { createRegExp } from "regex-wand"
+
+const route = createRegExp("ok")`,
+			"type-only.ts",
+		)
+		const mixedSpecifier = await transformHandler.call(
+			{ parse: parseWithTypeSpecifier },
+			`import { createRegExp, digit, WandRegExp } from "regex-wand"
+
+const route = createRegExp("id:", digit.times.atLeast(1).grouped())`,
+			"mixed-type.ts",
+		)
+
+		expect(declarationOnly).toBeUndefined()
+		expect(mixedSpecifier?.code).toContain("/id:(\\d{1,})/")
+		expect(mixedSpecifier?.code).toContain("WandRegExp")
+		expect(mixedSpecifier?.code).toContain('from "regex-wand"')
+		expect(mixedSpecifier?.code).not.toContain("createRegExp(")
 	})
 
 	it("ignores files without regex-wand imports or supported builders", async () => {

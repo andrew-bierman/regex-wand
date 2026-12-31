@@ -11,13 +11,21 @@ type AstNode = {
 }
 
 type ImportSpecifierNode = AstNode & {
+	importKind?: string
 	imported?: { type: string; name?: string; value?: unknown }
 	local?: { name?: string }
 }
 
 type ImportDeclarationNode = AstNode & {
+	importKind?: string
 	source?: { value?: unknown }
 	specifiers?: ImportSpecifierNode[]
+}
+
+type Replacement = {
+	end: number
+	start: number
+	value: string
 }
 
 type RegexWandImport = {
@@ -31,8 +39,14 @@ type CallExpressionNode = AstNode & {
 }
 
 type MemberExpressionNode = AstNode & {
+	computed?: boolean
 	object?: AstNode & { name?: string }
-	property?: AstNode & { name?: string }
+	property?: AstNode & {
+		name?: string
+		value?: unknown
+		expressions?: AstNode[]
+		quasis?: Array<{ value?: { cooked?: string } }>
+	}
 }
 
 type IdentifierNode = AstNode & { name?: string }
@@ -64,7 +78,7 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 			if (!code.includes(REGEX_WAND_SPECIFIER)) return
 
 			const ast = parseCode(code, this.parse) as AstNode
-			const contextMap = { ...REGEX_WAND_CONTEXT }
+			const contextMap: Record<string, unknown> = {}
 			const wrapperNames = new Set<string>()
 			const namespaceNames = new Set<string>()
 			const regexWandImports: RegexWandImport[] = []
@@ -75,29 +89,27 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 
 				const declaration = node as ImportDeclarationNode
 				if (declaration.source?.value !== REGEX_WAND_SPECIFIER) return
+				if (declaration.importKind === "type") return
 
 				hasRelevantImport = true
-				const localNames = declaration.specifiers
-					?.map((specifier) => specifier.local?.name)
-					.filter((name): name is string => Boolean(name))
-				if (declaration.start != null && declaration.end != null && localNames?.length) {
-					regexWandImports.push({
-						start: declaration.start,
-						end: declaration.end,
-						localNames,
-					})
-				}
-
+				const localNames: string[] = []
+				let hasTypeOnlySpecifier = false
 				for (const specifier of declaration.specifiers ?? []) {
-					if (specifier.type === "ImportNamespaceSpecifier" && specifier.local?.name) {
+					if (specifier.importKind === "type") {
+						hasTypeOnlySpecifier = true
+						continue
+					}
+
+					if (!specifier.local?.name) continue
+					localNames.push(specifier.local.name)
+
+					if (specifier.type === "ImportNamespaceSpecifier") {
 						namespaceNames.add(specifier.local.name)
 						contextMap[specifier.local.name] = regexWand
 						continue
 					}
 
-					if (specifier.type !== "ImportSpecifier" || !specifier.local?.name) {
-						continue
-					}
+					if (specifier.type !== "ImportSpecifier") continue
 
 					const importedName = getImportedName(specifier)
 					if (!importedName || !(importedName in regexWand)) continue
@@ -107,19 +119,33 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 						wrapperNames.add(specifier.local.name)
 					}
 				}
+
+				if (
+					!hasTypeOnlySpecifier &&
+					declaration.start != null &&
+					declaration.end != null &&
+					localNames.length
+				) {
+					regexWandImports.push({
+						start: declaration.start,
+						end: declaration.end,
+						localNames,
+					})
+				}
 			})
 
 			if (!hasRelevantImport) return
 
 			const context = createContext(contextMap)
-			const replacements: Array<{ end: number; start: number; value: string }> = []
+			const replacements: Replacement[] = []
 
-			walkAST(ast, (node) => {
+			walkASTWithScopes(ast, [], (node, scopes) => {
 				if (node.type !== "CallExpression") return
 				if (node.start == null || node.end == null) return
 
 				const call = node as CallExpressionNode
 				if (!isRegexWandBuilderCall(call, wrapperNames, namespaceNames)) return
+				if (hasShadowedReference(call, scopes, contextMap)) return
 
 				try {
 					const value = runInContext(code.slice(node.start, node.end), context)
@@ -128,20 +154,23 @@ export const RegexWandTransformPlugin = createUnplugin(() => {
 					replacements.push({
 						start: node.start,
 						end: node.end,
-						value: createAdapterExpression(value),
+						value: createAdapterExpression(value, code),
 					})
 				} catch {
 					// Match Magic Regex transform behavior: dynamic expressions are left alone.
 				}
 			})
 
-			if (replacements.length === 0) return
+			const callReplacements = filterNonOverlappingReplacements(replacements)
+			if (callReplacements.length === 0) return
 
+			const importRemovals = collectUnusedImportRemovals(
+				code,
+				regexWandImports,
+				callReplacements,
+			)
 			return {
-				code: cleanupUnusedRegexWandImports(
-					applyReplacements(code, replacements),
-					regexWandImports,
-				),
+				code: applyReplacements(code, [...callReplacements, ...importRemovals]),
 				map: null,
 			}
 		},
@@ -164,6 +193,215 @@ function walkAST(node: AstNode, enter: (node: AstNode) => void) {
 		}
 
 		if (isAstNode(value)) walkAST(value, enter)
+	}
+}
+
+function walkASTWithScopes(
+	node: AstNode,
+	scopes: readonly Set<string>[],
+	enter: (node: AstNode, scopes: readonly Set<string>[]) => void,
+) {
+	const bindings = new Set<string>()
+	collectScopeBindings(node, bindings)
+
+	const nextScopes = bindings.size > 0 ? [...scopes, bindings] : scopes
+	enter(node, nextScopes)
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) walkASTWithScopes(child, nextScopes, enter)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) walkASTWithScopes(value, nextScopes, enter)
+	}
+}
+
+function collectScopeBindings(node: AstNode, names: Set<string>) {
+	if (
+		node.type === "Program" ||
+		node.type === "BlockStatement" ||
+		node.type === "StaticBlock"
+	) {
+		for (const statement of (node.body as AstNode[] | undefined) ?? []) {
+			collectLexicalStatementNames(statement, names)
+		}
+		if (node.type !== "BlockStatement") collectVarNames(node, names)
+		return
+	}
+
+	if (node.type === "SwitchStatement") {
+		for (const switchCase of (node.cases as AstNode[] | undefined) ?? []) {
+			for (const statement of (switchCase.consequent as AstNode[] | undefined) ?? []) {
+				collectLexicalStatementNames(statement, names)
+			}
+		}
+		return
+	}
+
+	if (node.type === "ClassExpression") {
+		const id = node.id as IdentifierNode | undefined
+		if (id?.name) names.add(id.name)
+		return
+	}
+
+	if (
+		node.type === "FunctionDeclaration" ||
+		node.type === "FunctionExpression" ||
+		node.type === "ArrowFunctionExpression"
+	) {
+		if (node.type === "FunctionExpression") {
+			const id = node.id as IdentifierNode | undefined
+			if (id?.name) names.add(id.name)
+		}
+
+		for (const param of (node.params as AstNode[] | undefined) ?? []) {
+			collectPatternNames(param, names)
+		}
+		collectVarNames(node.body as AstNode | undefined, names)
+		return
+	}
+
+	if (node.type === "CatchClause") {
+		collectPatternNames(node.param as AstNode | undefined, names)
+		return
+	}
+
+	if (
+		node.type === "ForStatement" ||
+		node.type === "ForInStatement" ||
+		node.type === "ForOfStatement"
+	) {
+		const declaration =
+			node.type === "ForStatement"
+				? (node.init as AstNode | undefined)
+				: (node.left as AstNode | undefined)
+		if (declaration?.type === "VariableDeclaration") {
+			collectVariableDeclarationNames(declaration, names)
+		}
+	}
+}
+
+function collectVarNames(node: AstNode | undefined, names: Set<string>) {
+	if (!node) return
+	if (
+		node.type === "FunctionDeclaration" ||
+		node.type === "FunctionExpression" ||
+		node.type === "ArrowFunctionExpression"
+	) {
+		return
+	}
+	if (node.type === "VariableDeclaration" && node.kind === "var") {
+		collectVariableDeclarationNames(node, names)
+	}
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) collectVarNames(child, names)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) collectVarNames(value, names)
+	}
+}
+
+function collectLexicalStatementNames(statement: AstNode, names: Set<string>) {
+	if (statement.type === "VariableDeclaration") {
+		collectVariableDeclarationNames(statement, names)
+		return
+	}
+
+	if (statement.type === "FunctionDeclaration" || statement.type === "ClassDeclaration") {
+		const id = statement.id as IdentifierNode | undefined
+		if (id?.name) names.add(id.name)
+	}
+}
+
+function collectVariableDeclarationNames(node: AstNode, names: Set<string>) {
+	for (const declarator of (node.declarations as AstNode[] | undefined) ?? []) {
+		collectPatternNames(declarator.id as AstNode | undefined, names)
+	}
+}
+
+function collectPatternNames(pattern: AstNode | undefined, names: Set<string>) {
+	if (!pattern) return
+
+	if (pattern.type === "Identifier") {
+		const id = pattern as IdentifierNode
+		if (id.name) names.add(id.name)
+		return
+	}
+
+	if (pattern.type === "ObjectPattern") {
+		for (const property of (pattern.properties as AstNode[] | undefined) ?? []) {
+			if (property.type === "RestElement") {
+				collectPatternNames(property.argument as AstNode | undefined, names)
+			} else {
+				collectPatternNames(property.value as AstNode | undefined, names)
+			}
+		}
+		return
+	}
+
+	if (pattern.type === "ArrayPattern") {
+		for (const element of (pattern.elements as Array<AstNode | null> | undefined) ?? []) {
+			collectPatternNames(element ?? undefined, names)
+		}
+		return
+	}
+
+	if (pattern.type === "AssignmentPattern") {
+		collectPatternNames(pattern.left as AstNode | undefined, names)
+		return
+	}
+
+	if (pattern.type === "RestElement") {
+		collectPatternNames(pattern.argument as AstNode | undefined, names)
+	}
+}
+
+function hasShadowedReference(
+	call: CallExpressionNode,
+	scopes: readonly Set<string>[],
+	contextMap: Record<string, unknown>,
+) {
+	if (scopes.length === 0) return false
+
+	const names = new Set<string>()
+	collectIdentifierNames(call, names)
+	for (const name of names) {
+		if (!(name in contextMap)) continue
+		if (scopes.some((scope) => scope.has(name))) return true
+	}
+	return false
+}
+
+function collectIdentifierNames(node: AstNode, names: Set<string>) {
+	if (node.type === "Identifier") {
+		const id = node as IdentifierNode
+		if (id.name) names.add(id.name)
+		return
+	}
+
+	for (const value of Object.values(node)) {
+		if (!value || typeof value !== "object") continue
+
+		if (Array.isArray(value)) {
+			for (const child of value) {
+				if (isAstNode(child)) collectIdentifierNames(child, names)
+			}
+			continue
+		}
+
+		if (isAstNode(value)) collectIdentifierNames(value, names)
 	}
 }
 
@@ -217,23 +455,75 @@ function isRegexWandBuilderCall(
 	if (callee.type !== "MemberExpression") return false
 
 	const member = callee as MemberExpressionNode
+	const propertyName = getMemberPropertyName(member)
 	return (
 		namespaceNames.has(member.object?.name ?? "") &&
-		WRAPPER_EXPORTS.has(member.property?.name ?? "")
+		propertyName !== undefined &&
+		WRAPPER_EXPORTS.has(propertyName)
 	)
 }
 
-function createAdapterExpression(value: RegExp) {
-	const literal = value.toString()
-	return `/*#__PURE__*/ (() => { const regex = ${literal}; return Object.assign(regex, { magic: ${literal}, ark: regex, toRegExp: () => new RegExp(regex.source, regex.flags) }) })()`
+function getMemberPropertyName(member: MemberExpressionNode) {
+	if (!member.computed) return member.property?.name
+
+	const property = member.property
+	if (!property) return undefined
+	if (property.type === "Literal" && typeof property.value === "string") {
+		return property.value
+	}
+	if (
+		property.type === "TemplateLiteral" &&
+		(!property.expressions || property.expressions.length === 0) &&
+		property.quasis?.length === 1
+	) {
+		return property.quasis[0]?.value?.cooked
+	}
+	return undefined
 }
 
-function applyReplacements(
+function createAdapterExpression(value: RegExp, code: string) {
+	const literal = value.toString()
+	let variable = "__regexWandRegExp"
+	while (hasIdentifier(code, variable)) variable += "_"
+	return `/*#__PURE__*/ (() => { const ${variable} = ${literal}; return Object.assign(${variable}, { magic: ${literal}, ark: ${variable}, toRegExp: () => new RegExp(${variable}.source, ${variable}.flags) }) })()`
+}
+
+function filterNonOverlappingReplacements(replacements: Replacement[]) {
+	const sorted = [...replacements].sort(
+		(left, right) => left.start - right.start || right.end - left.end,
+	)
+	const result: Replacement[] = []
+	let lastEnd = -1
+	for (const replacement of sorted) {
+		if (replacement.start < lastEnd) continue
+		result.push(replacement)
+		lastEnd = replacement.end
+	}
+	return result
+}
+
+function collectUnusedImportRemovals(
 	code: string,
-	replacements: Array<{ end: number; start: number; value: string }>,
-) {
+	imports: RegexWandImport[],
+	callReplacements: Replacement[],
+): Replacement[] {
+	const analysisCode = blankRanges(code, [...imports, ...callReplacements])
+	return imports
+		.filter((declaration) =>
+			declaration.localNames.every(
+				(localName) => !hasIdentifier(analysisCode, localName),
+			),
+		)
+		.map((declaration) => ({
+			start: declaration.start,
+			end: includeTrailingLineBreak(code, declaration.end),
+			value: "",
+		}))
+}
+
+function applyReplacements(code: string, replacements: Replacement[]) {
 	let result = code
-	for (const replacement of replacements.sort(
+	for (const replacement of [...replacements].sort(
 		(left, right) => right.start - left.start,
 	)) {
 		result =
@@ -242,26 +532,6 @@ function applyReplacements(
 			result.slice(replacement.end)
 	}
 	return result
-}
-
-function cleanupUnusedRegexWandImports(code: string, imports: RegexWandImport[]) {
-	const codeWithoutImports = blankRanges(code, imports)
-	const removals = imports.filter((declaration) =>
-		declaration.localNames.every(
-			(localName) => !hasIdentifier(codeWithoutImports, localName),
-		),
-	)
-
-	if (removals.length === 0) return code
-
-	return applyReplacements(
-		code,
-		removals.map((declaration) => ({
-			start: declaration.start,
-			end: includeTrailingLineBreak(code, declaration.end),
-			value: "",
-		})),
-	)
 }
 
 function blankRanges(code: string, ranges: Array<{ end: number; start: number }>) {
