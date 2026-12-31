@@ -36,13 +36,27 @@ export {
 } from "magic-regexp"
 
 export type MagicInput = string | Input<string, string, (string | undefined)[]>
-type RegexFlag = "d" | "g" | "i" | "m" | "s" | "u" | "v" | "y"
-export type MagicFlagInput = Flag | readonly Flag[] | ReadonlySet<Flag> | string
+/** All native RegExp flags, including `v` (unicodeSets), which Magic Regex 0.11 does not expose. */
+export type WandFlag = "d" | "g" | "i" | "m" | "s" | "u" | "v" | "y"
+/** The `v` (unicodeSets) flag, as a literal so flag inference stays precise. */
+export const unicodeSets = "v" as const satisfies WandFlag
+export type MagicFlagInput =
+	| WandFlag
+	| readonly WandFlag[]
+	| ReadonlySet<WandFlag>
+	| string
 export type RegexMatchMode = "contains" | "exact"
 type ArkFlags =
 	`${"d" | ""}${"g" | ""}${"i" | ""}${"m" | ""}${"s" | ""}${"u" | "v" | ""}${"y" | ""}`
 type IndexedCaptures = Array<string | undefined>
 type NamedCaptures = Record<string, string | undefined>
+
+export type InferPattern<R> = R extends { readonly infer: infer Pattern } ? Pattern : never
+export type InferCaptures<R> =
+	R extends { readonly inferCaptures: infer Captures } ? Captures : never
+export type InferNamedCaptures<R> =
+	R extends { readonly inferNamedCaptures: infer Names } ? Names : never
+export type InferFlags<R> = R extends { readonly flags: infer Flags } ? Flags : never
 
 type MagicFromInputs<Inputs extends readonly MagicInput[]> = ReturnType<
 	typeof createMagicRegExp<[...Inputs]>
@@ -53,36 +67,88 @@ type MagicLiteral<R> =
 		? Value
 		: never
 
-type SplitMagicBody<
-	Rest extends string,
-	Source extends string = "",
-> = Rest extends `${infer Before}\\/${infer After}`
-	? SplitMagicBody<After, `${Source}${Before}/`>
-	: Rest extends `${infer Before}/${infer Flags}`
-		? [NormalizeRegexFlags<Flags>] extends [never]
-			? never
-			: NormalizeRegexFlags<Flags> extends infer NormalizedFlags extends ArkFlags
-				? [source: `${Source}${Before}`, flags: NormalizedFlags]
-				: never
+type CountFlag<Flags extends string, Target extends string, Acc extends unknown[] = []> =
+	Flags extends `${infer First}${infer Rest}`
+		? First extends Target
+			? CountFlag<Rest, Target, [...Acc, 1]>
+			: CountFlag<Rest, Target, Acc>
+		: Acc["length"]
+
+type HasFlag<Flags extends string, Candidate extends string> = Flags extends `${string}${Candidate}${string}` ? true : false
+
+type FlagProblem<Flags extends string> = HasFlag<Flags, "u"> extends true
+	? HasFlag<Flags, "v"> extends true
+		? WandCompatibilityError<"Flags 'u' and 'v' are mutually exclusive", Flags>
 		: never
+	: CountFlag<Flags, "d"> extends 0 | 1
+		? CountFlag<Flags, "g"> extends 0 | 1
+			? CountFlag<Flags, "i"> extends 0 | 1
+				? CountFlag<Flags, "m"> extends 0 | 1
+					? CountFlag<Flags, "s"> extends 0 | 1
+						? CountFlag<Flags, "u"> extends 0 | 1
+							? CountFlag<Flags, "v"> extends 0 | 1
+								? CountFlag<Flags, "y"> extends 0 | 1
+									? never
+									: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+								: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+							: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+						: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+					: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+				: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+			: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+		: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+	: WandCompatibilityError<"Duplicate flag in flag string", Flags>
 
 type AreRegexFlags<Flags extends string> = Flags extends ""
 	? true
 	: Flags extends `${infer First}${infer Rest}`
-		? First extends RegexFlag
+		? First extends WandFlag
 			? AreRegexFlags<Rest>
 			: false
 		: false
 
-type FlagTextIfPresent<
-	Flags extends string,
-	Candidate extends RegexFlag,
-> = Flags extends `${string}${Candidate}${string}` ? Candidate : ""
+type FlagTextIfPresent<Flags extends string, Candidate extends WandFlag> =
+	Flags extends `${string}${Candidate}${string}` ? Candidate : ""
 
-type NormalizeRegexFlags<Flags extends string> =
-	AreRegexFlags<Flags> extends true
-		? `${FlagTextIfPresent<Flags, "d">}${FlagTextIfPresent<Flags, "g">}${FlagTextIfPresent<Flags, "i">}${FlagTextIfPresent<Flags, "m">}${FlagTextIfPresent<Flags, "s">}${FlagTextIfPresent<Flags, "u">}${FlagTextIfPresent<Flags, "v">}${FlagTextIfPresent<Flags, "y">}`
+type NormalizeRegexFlags<Flags extends string> = AreRegexFlags<Flags> extends true
+	? FlagProblem<Flags> extends infer Problem
+		? [Problem] extends [never]
+			? `${FlagTextIfPresent<Flags, "d">}${FlagTextIfPresent<Flags, "g">}${FlagTextIfPresent<Flags, "i">}${FlagTextIfPresent<Flags, "m">}${FlagTextIfPresent<Flags, "s">}${FlagTextIfPresent<Flags, "u">}${FlagTextIfPresent<Flags, "v">}${FlagTextIfPresent<Flags, "y">}`
+			: Problem
 		: never
+	: never
+
+/**
+ * Escape-pair-aware scan of a Magic Regex literal body. A backslash always
+ * consumes the next character as one pair, so `\\` before the closing `/`
+ * is a literal backslash, not an escaped slash. A `/` inside a character
+ * class does not terminate the literal, and `\\]` does not close a class.
+ */
+type SplitMagicBody<
+	Rest extends string,
+	Source extends string = "",
+	InClass extends boolean = false,
+> = Rest extends `\\${infer After}`
+	? After extends `${infer Escaped}${infer Tail}`
+		? Escaped extends "/"
+			? SplitMagicBody<Tail, `${Source}/`, InClass>
+			: SplitMagicBody<Tail, `${Source}\\${Escaped}`, InClass>
+		: never
+	: Rest extends `/${infer Flags}`
+		? InClass extends true
+			? SplitMagicBody<Flags, `${Source}/`, InClass>
+			: NormalizeRegexFlags<Flags> extends infer Normalized
+				? Normalized extends string
+					? [source: Source, flags: Normalized & ArkFlags]
+					: Normalized
+				: never
+		: Rest extends `[${infer Tail}`
+			? SplitMagicBody<Tail, `${Source}[`, true>
+			: Rest extends `]${infer Tail}`
+				? SplitMagicBody<Tail, `${Source}]`, false>
+				: Rest extends `${infer First}${infer Tail}`
+					? SplitMagicBody<Tail, `${Source}${First}`, InClass>
+					: never
 
 /**
  * Splits Magic Regex's type-level literal form into the source and flags that
