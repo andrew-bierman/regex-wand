@@ -97,7 +97,52 @@ type FlagProblem<Flags extends string> = HasFlag<Flags, "u"> extends true
 				: WandCompatibilityError<"Duplicate flag in flag string", Flags>
 			: WandCompatibilityError<"Duplicate flag in flag string", Flags>
 		: WandCompatibilityError<"Duplicate flag in flag string", Flags>
-	: WandCompatibilityError<"Duplicate flag in flag string", Flags>
+
+type HasDuplicateFlag<Flags extends readonly unknown[]> =
+	Flags extends readonly [infer Head, ...infer Rest]
+		? Head extends Rest[number]
+			? true
+			: HasDuplicateFlag<Rest>
+		: false
+
+type HasBothUnicodeFlags<Flags extends readonly unknown[]> =
+	[Extract<Flags[number], "u">] extends [never]
+		? false
+		: [Extract<Flags[number], "v">] extends [never]
+			? false
+			: true
+
+type FlagProblemForTuple<Flags extends readonly Flag[]> =
+	HasDuplicateFlag<Flags> extends true
+		? WandCompatibilityError<
+				"Duplicate flag in flag array",
+				`${Flags[number] & string}`
+			>
+		: HasBothUnicodeFlags<Flags> extends true
+			? WandCompatibilityError<
+					"Flags 'u' and 'v' are mutually exclusive",
+					`${Flags[number] & string}`
+				>
+			: never
+
+type FlagProblemForUnion<Union extends string> =
+	[Extract<Union, "u">] extends [never]
+		? never
+		: [Extract<Union, "v">] extends [never]
+			? never
+			: WandCompatibilityError<
+					"Flags 'u' and 'v' are mutually exclusive",
+					Union
+				>
+
+type FlagProblemForInput<Flags extends MagicFlagInput> =
+	Flags extends string
+		? FlagProblem<Flags>
+		: Flags extends readonly Flag[]
+			? FlagProblemForTuple<Flags>
+			: Flags extends ReadonlySet<infer Union extends Flag>
+				? FlagProblemForUnion<Union>
+				: never
 
 type AreRegexFlags<Flags extends string> = Flags extends ""
 	? true
